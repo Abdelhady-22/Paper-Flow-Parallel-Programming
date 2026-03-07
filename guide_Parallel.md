@@ -2670,6 +2670,742 @@ docker-compose down -v
 
 ---
 
+### 29.7 GitHub Actions — CI/CD Workflow
+
+The CI/CD pipeline automates testing, building, and pushing Docker images to Docker Hub (or any container registry) on every push or pull request. It runs in two stages: **CI** (test + lint) and **CD** (build + push images).
+
+---
+
+#### Workflow Overview
+
+```
+Push to main / Pull Request
+        ↓
+┌─────────────────────────────────┐
+│         CI Stage                │
+│  lint → unit tests → security   │
+└──────────────┬──────────────────┘
+               │ (only on push to main)
+┌──────────────▼──────────────────┐
+│         CD Stage                │
+│  build images → push to registry│
+│  → deploy (optional)            │
+└─────────────────────────────────┘
+```
+
+---
+
+#### Workflow File
+
+```yaml
+# .github/workflows/ci-cd.yml
+
+name: CI/CD — Build and Push Docker Images
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+env:
+  REGISTRY: docker.io
+  IMAGE_PREFIX: ${{ secrets.DOCKERHUB_USERNAME }}/research-paper-assistant
+
+jobs:
+
+  # ────────────────────────────────────────────────────────────
+  # JOB 1: Lint & Test (runs on every push and PR)
+  # ────────────────────────────────────────────────────────────
+  ci:
+    name: Lint and Test
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: test_db
+          POSTGRES_USER: test_user
+          POSTGRES_PASSWORD: test_password
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Run Ruff linter
+        run: ruff check . --output-format=github
+
+      - name: Run Black formatter check
+        run: black --check .
+
+      - name: Run type checking (mypy)
+        run: mypy services/ shared/ --ignore-missing-imports
+
+      - name: Run unit tests
+        env:
+          DATABASE_URL: postgresql+asyncpg://test_user:test_password@localhost:5432/test_db
+          REDIS_URL: redis://localhost:6379
+          LLM_PROVIDER: groq
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          SUMMARIZATION_MODE: model
+          QA_MODE: model
+          TRANSLATION_EN_AR_MODE: model
+          TRANSLATION_AR_EN_MODE: model
+          OCR_ENGINE: paddle
+          STT_PROVIDER: whisper
+          TTS_PROVIDER: edge_tts
+        run: |
+          pytest services/ shared/ \
+            --cov=services \
+            --cov=shared \
+            --cov-report=xml \
+            --cov-report=term-missing \
+            -v
+
+      - name: Upload coverage report
+        uses: codecov/codecov-action@v4
+        with:
+          file: ./coverage.xml
+          fail_ci_if_error: false
+
+      - name: Run security scan (bandit)
+        run: bandit -r services/ shared/ -ll --exit-zero
+
+      - name: Check for dependency vulnerabilities (safety)
+        run: safety check --full-report || true
+
+  # ────────────────────────────────────────────────────────────
+  # JOB 2: Build and Push Docker Images (only on push to main)
+  # ────────────────────────────────────────────────────────────
+  build-and-push:
+    name: Build and Push — ${{ matrix.service }}
+    runs-on: ubuntu-latest
+    needs: ci
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+
+    strategy:
+      matrix:
+        service:
+          - gateway
+          - chatbot_service
+          - summarization_service
+          - translation_service
+          - ocr_service
+          - qa_service
+          - voice_service
+          - agent_service
+          - export_service
+          - frontend
+      fail-fast: false   # continue building other images even if one fails
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Extract metadata (tags and labels)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE_PREFIX }}-${{ matrix.service }}
+          tags: |
+            type=sha,prefix=sha-,format=short
+            type=ref,event=branch
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build and push ${{ matrix.service }}
+        uses: docker/build-push-action@v5
+        with:
+          context: ./${{ matrix.service == 'frontend' && 'frontend' || format('services/{0}', matrix.service) }}
+          file: ./${{ matrix.service == 'frontend' && 'frontend' || format('services/{0}', matrix.service) }}/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          platforms: linux/amd64,linux/arm64
+
+  # ────────────────────────────────────────────────────────────
+  # JOB 3: Notify on completion
+  # ────────────────────────────────────────────────────────────
+  notify:
+    name: Notify Result
+    runs-on: ubuntu-latest
+    needs: [ci, build-and-push]
+    if: always()
+
+    steps:
+      - name: Report success
+        if: needs.build-and-push.result == 'success'
+        run: |
+          echo "✅ All images built and pushed successfully."
+          echo "Images pushed with tags: latest + sha-$(git rev-parse --short HEAD)"
+
+      - name: Report failure
+        if: needs.build-and-push.result == 'failure' || needs.ci.result == 'failure'
+        run: |
+          echo "❌ CI/CD pipeline failed. Check logs above."
+          exit 1
+```
+
+---
+
+#### Required GitHub Secrets
+
+Set these in your GitHub repository under **Settings → Secrets and variables → Actions**:
+
+| Secret | Description |
+|---|---|
+| `DOCKERHUB_USERNAME` | Your Docker Hub username |
+| `DOCKERHUB_TOKEN` | Docker Hub access token (not password) |
+| `GROQ_API_KEY` | Groq API key for running LLM tests in CI |
+
+---
+
+#### Workflow Triggers
+
+| Event | CI Runs | Images Built & Pushed |
+|---|---|---|
+| Pull Request → `main` | ✅ Yes | ❌ No |
+| Push → `develop` | ✅ Yes | ❌ No |
+| Push → `main` | ✅ Yes | ✅ Yes |
+
+---
+
+#### Image Tags Produced
+
+For every push to `main`, each service image is tagged with:
+
+```
+your-username/research-paper-assistant-chatbot_service:latest
+your-username/research-paper-assistant-chatbot_service:main
+your-username/research-paper-assistant-chatbot_service:sha-a3f9c12
+```
+
+The `sha-` tag allows pinning to an exact commit for rollback.
+
+---
+
+#### requirements-dev.txt (CI dependencies)
+
+```txt
+# All production dependencies
+-r requirements.txt
+
+# Testing
+pytest==7.4.0
+pytest-asyncio==0.23.0
+pytest-cov==4.1.0
+httpx==0.26.0          # for TestClient async
+
+# Code quality
+ruff==0.1.9
+black==24.1.1
+mypy==1.8.0
+
+# Security scanning
+bandit==1.7.7
+safety==3.0.1
+```
+
+---
+
+### 29.8 File Validation & Security
+
+Every file upload goes through a strict multi-layer validation pipeline before any processing begins. Validation happens at the **gateway level** and again inside the **OCR/ingestion service** — defense in depth.
+
+---
+
+#### 29.8.1 Validation Layers
+
+```
+File arrives at POST /upload
+        ↓
+Layer 1: Extension whitelist check       ← reject unknown extensions instantly
+        ↓
+Layer 2: File size limit check           ← reject oversized files
+        ↓
+Layer 3: MIME type verification          ← check actual content, not just name
+        ↓
+Layer 4: Magic bytes (file signature)    ← read first bytes to confirm real type
+        ↓
+Layer 5: File content integrity check    ← can the file actually be opened/parsed?
+        ↓
+Layer 6: Malware scan (optional)         ← ClamAV integration if configured
+        ↓
+File accepted → processing begins
+```
+
+---
+
+#### 29.8.2 Allowed File Types
+
+| Extension | MIME Type | Magic Bytes | Max Size |
+|---|---|---|---|
+| `.pdf` | `application/pdf` | `%PDF` (25 50 44 46) | 50 MB |
+| `.docx` | `application/vnd.openxmlformats-officedocument.wordprocessingml.document` | `PK` (50 4B) | 30 MB |
+| `.png` | `image/png` | `\x89PNG` | 20 MB |
+| `.jpg` / `.jpeg` | `image/jpeg` | `\xFF\xD8\xFF` | 20 MB |
+| `.tiff` | `image/tiff` | `II` or `MM` | 30 MB |
+| `.bmp` | `image/bmp` | `BM` | 20 MB |
+| `.wav` | `audio/wav` | `RIFF` | 25 MB |
+| `.webm` | `audio/webm` | `\x1A\x45\xDF\xA3` | 25 MB |
+
+---
+
+#### 29.8.3 File Validator Implementation
+
+```python
+# shared/security/file_validator.py
+
+import magic
+from pathlib import Path
+from fastapi import UploadFile, HTTPException
+from shared.logger.logger import get_logger
+from shared.error_handler.exceptions import (
+    FileTooLargeException,
+    UnsupportedFileTypeException,
+    CorruptedFileException,
+    SuspiciousFileException
+)
+
+logger = get_logger(__name__)
+
+# ── Allowed types configuration ────────────────────────────────────────
+ALLOWED_EXTENSIONS = {".pdf", ".docx", ".png", ".jpg", ".jpeg", ".tiff", ".bmp"}
+AUDIO_EXTENSIONS   = {".wav", ".webm", ".mp3", ".ogg"}
+
+ALLOWED_MIME_TYPES = {
+    ".pdf":  "application/pdf",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".png":  "image/png",
+    ".jpg":  "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".tiff": "image/tiff",
+    ".bmp":  "image/bmp",
+    ".wav":  "audio/wav",
+    ".webm": "audio/webm"
+}
+
+MAGIC_BYTES = {
+    ".pdf":  b"%PDF",
+    ".png":  b"\x89PNG",
+    ".jpg":  b"\xff\xd8\xff",
+    ".jpeg": b"\xff\xd8\xff",
+    ".bmp":  b"BM",
+    ".wav":  b"RIFF",
+}
+
+MAX_FILE_SIZES: dict[str, int] = {
+    ".pdf":  50 * 1024 * 1024,   # 50 MB
+    ".docx": 30 * 1024 * 1024,   # 30 MB
+    ".png":  20 * 1024 * 1024,   # 20 MB
+    ".jpg":  20 * 1024 * 1024,
+    ".jpeg": 20 * 1024 * 1024,
+    ".tiff": 30 * 1024 * 1024,
+    ".bmp":  20 * 1024 * 1024,
+    ".wav":  25 * 1024 * 1024,   # 25 MB
+    ".webm": 25 * 1024 * 1024,
+}
+
+
+class FileValidator:
+    """
+    Multi-layer file validator.
+    Validates extension, size, MIME type, magic bytes, and content integrity.
+    Never exposes internal error details to the user.
+    """
+
+    async def validate(self, file: UploadFile, context: str = "document") -> bytes:
+        """
+        Validate file and return its bytes if all checks pass.
+        context: "document" | "audio"
+        """
+        allowed = AUDIO_EXTENSIONS if context == "audio" else ALLOWED_EXTENSIONS
+
+        # ── Layer 1: Extension whitelist ───────────────────────────────
+        ext = Path(file.filename or "").suffix.lower()
+        if ext not in allowed:
+            logger.warning(
+                "file_rejected_extension",
+                filename=file.filename,
+                extension=ext,
+                context=context
+            )
+            raise UnsupportedFileTypeException(
+                f"File type '{ext}' is not supported. "
+                f"Allowed types: {', '.join(sorted(allowed))}"
+            )
+
+        # ── Layer 2: Read file content ─────────────────────────────────
+        content = await file.read()
+        await file.seek(0)  # reset for downstream processing
+
+        # ── Layer 3: File size limit ───────────────────────────────────
+        max_size = MAX_FILE_SIZES.get(ext, 20 * 1024 * 1024)
+        size_mb = round(len(content) / 1024 / 1024, 2)
+        max_mb  = round(max_size / 1024 / 1024)
+
+        if len(content) > max_size:
+            logger.warning(
+                "file_rejected_size",
+                filename=file.filename,
+                size_mb=size_mb,
+                max_mb=max_mb
+            )
+            raise FileTooLargeException(
+                f"File is too large ({size_mb} MB). "
+                f"Maximum allowed size for {ext} files is {max_mb} MB."
+            )
+
+        if len(content) == 0:
+            raise CorruptedFileException("The uploaded file is empty.")
+
+        # ── Layer 4: Magic bytes verification ─────────────────────────
+        expected_magic = MAGIC_BYTES.get(ext)
+        if expected_magic and not content.startswith(expected_magic):
+            logger.warning(
+                "file_rejected_magic_bytes",
+                filename=file.filename,
+                extension=ext
+            )
+            raise SuspiciousFileException(
+                "The file content does not match its extension. "
+                "Please upload a valid file."
+            )
+
+        # ── Layer 5: MIME type check (python-magic) ────────────────────
+        detected_mime = magic.from_buffer(content, mime=True)
+        expected_mime = ALLOWED_MIME_TYPES.get(ext, "")
+
+        # DOCX files are ZIP-based — python-magic detects them as zip
+        docx_mimes = {
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/zip"
+        }
+        mime_valid = (
+            detected_mime == expected_mime
+            or (ext == ".docx" and detected_mime in docx_mimes)
+        )
+
+        if not mime_valid:
+            logger.warning(
+                "file_rejected_mime",
+                filename=file.filename,
+                detected_mime=detected_mime,
+                expected_mime=expected_mime
+            )
+            raise SuspiciousFileException(
+                "The file appears to be invalid or corrupted. "
+                "Please upload a valid file."
+            )
+
+        # ── Layer 6: Content integrity ─────────────────────────────────
+        await self._verify_content_integrity(content, ext, file.filename)
+
+        logger.info(
+            "file_accepted",
+            filename=file.filename,
+            extension=ext,
+            size_mb=size_mb
+        )
+        return content
+
+    async def _verify_content_integrity(
+        self, content: bytes, ext: str, filename: str
+    ) -> None:
+        """Try to open the file with the appropriate library to confirm it's valid."""
+        try:
+            if ext == ".pdf":
+                import pypdf
+                from io import BytesIO
+                pypdf.PdfReader(BytesIO(content))
+
+            elif ext == ".docx":
+                import docx
+                from io import BytesIO
+                docx.Document(BytesIO(content))
+
+            elif ext in {".png", ".jpg", ".jpeg", ".tiff", ".bmp"}:
+                from PIL import Image
+                from io import BytesIO
+                img = Image.open(BytesIO(content))
+                img.verify()
+
+        except Exception as e:
+            logger.warning(
+                "file_integrity_failed",
+                filename=filename,
+                extension=ext,
+                error=str(e)
+            )
+            raise CorruptedFileException(
+                "The file appears to be corrupted or unreadable. "
+                "Please try uploading the file again."
+            )
+```
+
+---
+
+#### 29.8.4 New Security Exceptions
+
+```python
+# shared/error_handler/exceptions.py  (additions)
+
+class FileTooLargeException(AppBaseException): pass
+class UnsupportedFileTypeException(AppBaseException): pass
+class CorruptedFileException(AppBaseException): pass
+class SuspiciousFileException(AppBaseException): pass
+class MissingAPIKeyException(AppBaseException): pass
+```
+
+---
+
+#### 29.8.5 Using the Validator in Routes
+
+```python
+# ocr_service/routes/ocr_routes.py
+
+from shared.security.file_validator import FileValidator
+
+router = APIRouter(prefix="/ocr", tags=["ocr"])
+validator = FileValidator()
+
+@router.post("/extract")
+async def extract_text(
+    file: UploadFile,
+    engine: str = "paddle",
+    service: OCRService = Depends()
+):
+    # Validate before any processing — fail fast
+    file_bytes = await validator.validate(file, context="document")
+
+    result = await service.extract(file_bytes, file.filename, engine)
+    return result
+
+
+# voice_service/routes/stt_routes.py
+@router.post("/voice/stt")
+async def speech_to_text(
+    audio: UploadFile,
+    language: str = "en",
+    service: ASRService = Depends()
+):
+    audio_bytes = await validator.validate(audio, context="audio")
+    transcript = await service.transcribe(audio_bytes, language)
+    return {"text": transcript}
+```
+
+---
+
+#### 29.8.6 Frontend File Validation (First Defense Layer)
+
+Validation also happens on the frontend before the file is even sent — giving the user instant feedback without a round trip to the server.
+
+```typescript
+// frontend/src/utils/fileValidator.ts
+
+const ALLOWED_DOC_TYPES = [
+  "application/pdf",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  "image/png", "image/jpeg", "image/tiff", "image/bmp"
+];
+
+const ALLOWED_AUDIO_TYPES = ["audio/wav", "audio/webm", "audio/ogg"];
+
+const MAX_SIZES_MB: Record<string, number> = {
+  "application/pdf": 50,
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": 30,
+  "image/png": 20,
+  "image/jpeg": 20,
+  "image/tiff": 30,
+  "image/bmp": 20,
+  "audio/wav": 25,
+  "audio/webm": 25
+};
+
+export interface ValidationResult {
+  valid: boolean;
+  error?: string;
+}
+
+export function validateFile(
+  file: File,
+  context: "document" | "audio" = "document"
+): ValidationResult {
+  const allowed = context === "audio" ? ALLOWED_AUDIO_TYPES : ALLOWED_DOC_TYPES;
+
+  // Check MIME type
+  if (!allowed.includes(file.type)) {
+    return {
+      valid: false,
+      error: `File type not supported. Allowed: ${allowed.join(", ")}`
+    };
+  }
+
+  // Check file size
+  const maxMB = MAX_SIZES_MB[file.type] ?? 20;
+  const fileMB = file.size / 1024 / 1024;
+  if (fileMB > maxMB) {
+    return {
+      valid: false,
+      error: `File too large (${fileMB.toFixed(1)} MB). Maximum is ${maxMB} MB.`
+    };
+  }
+
+  // Check for empty file
+  if (file.size === 0) {
+    return { valid: false, error: "The file is empty." };
+  }
+
+  return { valid: true };
+}
+```
+
+```typescript
+// Usage in upload component
+const handleFileSelect = (file: File) => {
+  const result = validateFile(file, "document");
+  if (!result.valid) {
+    toast.error(result.error!);
+    return;
+  }
+  uploadFile(file);
+};
+```
+
+---
+
+#### 29.8.7 Filename Sanitization
+
+Uploaded filenames are sanitized before storing to prevent path traversal attacks and injection:
+
+```python
+# shared/security/filename_sanitizer.py
+
+import re
+from pathlib import Path
+
+def sanitize_filename(filename: str) -> str:
+    """
+    Remove dangerous characters from filenames.
+    Prevents path traversal (../../etc/passwd) and injection attacks.
+    """
+    # Get only the base name — strip any directory components
+    name = Path(filename).name
+
+    # Keep only safe characters: letters, digits, dots, hyphens, underscores
+    name = re.sub(r"[^\w.\-]", "_", name)
+
+    # Remove leading dots (hidden files on Unix)
+    name = name.lstrip(".")
+
+    # Limit filename length
+    if len(name) > 255:
+        stem = Path(name).stem[:200]
+        suffix = Path(name).suffix
+        name = stem + suffix
+
+    # Fallback if name becomes empty after sanitization
+    if not name or name == Path(name).suffix:
+        name = f"uploaded_file{Path(filename).suffix}"
+
+    return name
+```
+
+---
+
+#### 29.8.8 Secure File Storage Paths
+
+Files are stored with UUID-based paths — never using the original filename in the storage path:
+
+```python
+# shared/storage/file_storage.py
+
+import uuid
+from pathlib import Path
+from shared.security.filename_sanitizer import sanitize_filename
+
+async def store_file(
+    content: bytes,
+    original_filename: str,
+    user_id: str,
+    base_dir: str
+) -> dict:
+    """
+    Store file safely using UUID path.
+    Returns storage metadata — original name stored in DB only, not in path.
+    """
+    paper_id = str(uuid.uuid4())
+    safe_name = sanitize_filename(original_filename)
+    ext = Path(safe_name).suffix
+
+    # Path uses UUIDs — original name never appears in filesystem path
+    storage_path = Path(base_dir) / user_id / paper_id / f"file{ext}"
+    storage_path.parent.mkdir(parents=True, exist_ok=True)
+
+    storage_path.write_bytes(content)
+
+    return {
+        "paper_id": paper_id,
+        "storage_path": str(storage_path),
+        "original_filename": safe_name,  # sanitized name stored in DB
+        "size_bytes": len(content)
+    }
+```
+
+---
+
+#### 29.8.9 Validation Summary
+
+| Check | Where | What it catches |
+|---|---|---|
+| Extension whitelist | Frontend + Backend | Wrong file types |
+| File size limit | Frontend + Backend | Oversized uploads |
+| Empty file check | Backend | Zero-byte files |
+| Magic bytes check | Backend | Extension spoofing (e.g. `.exe` renamed to `.pdf`) |
+| MIME type check | Backend | Mismatched content types |
+| Content integrity | Backend | Corrupted/unreadable files |
+| Filename sanitization | Backend | Path traversal, injection |
+| UUID-based storage | Backend | Directory traversal in paths |
+
+---
+
 ## 30. Feature-to-Technology Mapping
 
 | Feature | Async | Batch | Redis | Qdrant+RAG | WebSocket | Export |
@@ -2861,6 +3597,35 @@ This checklist covers everything needed to go from zero to a fully running syste
 - [ ] OCR engine mock for offline testing
 - [ ] Load test for rate limiting validation
 
+### CI/CD & GitHub Actions
+
+- [ ] `.github/workflows/ci-cd.yml` created in repository
+- [ ] `DOCKERHUB_USERNAME` secret added to GitHub repository
+- [ ] `DOCKERHUB_TOKEN` secret added to GitHub repository
+- [ ] `GROQ_API_KEY` secret added for CI test runs
+- [ ] `requirements-dev.txt` created with ruff, black, mypy, pytest, bandit, safety
+- [ ] CI pipeline runs on pull requests (lint + tests only)
+- [ ] CD pipeline runs on push to `main` (build + push all images)
+- [ ] All 10 service images build successfully in Actions
+- [ ] Image tags verified on Docker Hub (latest + sha- tag)
+- [ ] Matrix build confirmed: no single service failure blocks others
+
+### File Validation & Security
+
+- [ ] `shared/security/file_validator.py` implemented with all 6 layers
+- [ ] `shared/security/filename_sanitizer.py` implemented
+- [ ] `shared/storage/file_storage.py` using UUID-based paths
+- [ ] New security exceptions added to exception hierarchy
+- [ ] `python-magic` and `Pillow` added to requirements.txt
+- [ ] File validator used in all upload routes (OCR, papers, voice)
+- [ ] Frontend `fileValidator.ts` implemented with type + size checks
+- [ ] Extension whitelist tested with disallowed file types (expect rejection)
+- [ ] Magic bytes check tested (rename .exe to .pdf — expect rejection)
+- [ ] File size limit tested (oversized file — expect friendly error message)
+- [ ] Empty file upload tested (expect rejection)
+- [ ] Filename sanitization tested with path traversal attempt (`../../etc/passwd`)
+- [ ] Storage paths confirmed to use UUIDs (no original filenames in paths)
+
 ### Production Readiness
 
 - [ ] All Docker containers build without errors
@@ -2871,6 +3636,8 @@ This checklist covers everything needed to go from zero to a fully running syste
 - [ ] Error handling verified (no system errors shown to users)
 - [ ] Log output validated (structured JSON format)
 - [ ] Rate limits tested (429 responses return friendly messages)
+- [ ] GitHub Actions CI passes on a test PR
+- [ ] GitHub Actions CD pushes images successfully on merge to main
 
 ---
 
